@@ -42,15 +42,18 @@ def php_sites(loc, usage, m):
     ctx = phpcross.Context(loc.parsed, helpers)
     name, file, line = got.group(1), got.group(2), int(got.group(3))
     found = [
-        (paren, arg) for w, at, paren, arg in phpcross.sites(ctx, table, rel)
+        (paren, arg, w.exposed) for w, at, paren, arg in phpcross.sites(ctx, table, rel)
         if at == usage.line and (w.name, w.file, w.line) == (name, file, line) and w.resolved.path == usage.path
         and w.resolved.method == usage.method
     ]
     if len(found) != 1:
         return Sites(found_call=False)
-    (paren, arg), out, src = found[0], Sites(), loc.src
-    if not src.balanced or src.uncertain or loc._unbounded_near(paren):
+    (paren, arg, exposed), out, src = found[0], Sites(), loc.src
+    if not src.balanced or src.uncertain or loc._doubtful(paren) or loc._unbounded_near(paren):
         out.why = "unbounded"
+        return out
+    if exposed:
+        out.why = fixhelpers.SHARED  # the wrapper also uses its parameter without naming it
         return out
     i = src.skip_space(arg[0])
     opener = src.array_open(i)
@@ -70,7 +73,8 @@ def _escapes(bindings, name: str, at: int, head: str) -> bool:
     from .phpscope import INPLACE, OPAQUE, READS_ALL, UNBOUNDED, USED
 
     lo, hi = bindings.scopes.extent(at)
-    if READS_ALL.search(bindings.src.code, lo, hi) or UNBOUNDED.search(bindings.src.code, lo, hi):
+    words = bindings.src.words
+    if READS_ALL.search(words, lo, hi) or UNBOUNDED.search(words, lo, hi) or bindings.seen_unnamed(name, at):
         return True  # ``compact``, ``$$n``, ``${...}``, ``eval``, an include: anywhere in the function
     ours = {b.pos for b in bindings.reaching(name, at)}
     for u in bindings._in_scope(name, at):

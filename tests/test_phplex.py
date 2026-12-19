@@ -44,7 +44,7 @@ def test_html_outside_the_tags_is_not_code_and_a_closing_tag_ends_a_line_comment
         ("<p>it's (</p><?php", HTML), ("// done ", COMMENT), ("?><b>]</b><?=", HTML), ("?> tail (", HTML),
     ]
     assert lex.balanced and not lex.uncertain
-    assert lex.code.replace(" ", "") == "f(1);$x"
+    assert lex.code.replace(" ", "") == "f(1);;$x;"  # each ``?>`` ends its statement
 
 
 @pytest.mark.parametrize("body,balanced,uncertain", [

@@ -63,6 +63,7 @@ class Wrapper:
     method: bool = False
     owner: str = ""  # the class that defines it ("" for a function), as the language module names it
     scope: str = ""  # PHP: the namespace; JS/Python: the module the definition is exported from
+    exposed: bool = False  # PHP: its body may use the parameter some other way: callers are found, not edited
 
     @property
     def key(self) -> tuple[str, str]:

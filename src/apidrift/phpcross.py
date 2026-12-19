@@ -125,7 +125,7 @@ def collect(parsed: phpparse.Parsed, helpers: PhpHelpers, table: Table, rel: str
         owner = ctx.owner(d.pos) if d.method else None
         if d.method and (owner is None or owner.kind != "class"):
             continue  # a trait's method belongs to every class that uses it
-        table.add(Wrapper(LANG, d.name, rel, c.line, c.call, c.resolved, k, d.method, owner.fqn if owner else "", ctx.ns))
+        table.add(Wrapper(LANG, d.name, rel, c.line, c.call, c.resolved, k, d.method, owner.fqn if owner else "", ctx.ns, helpers.exposes(d, k)))
 
 
 def _comment(src, p: int) -> bool:

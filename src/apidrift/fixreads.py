@@ -77,7 +77,7 @@ def _read(parsed, helpers: PhpHelpers, quote: int, key: str):
     if text[p - 2 : p] in ("->", "::") or text[p - 1 : p] == "$":
         return None
     d = helpers.enclosing(start)
-    if d is None or bindings.dynamic(name, start) or READS_ALL.search(src.code, d.open, d.close):
+    if d is None or bindings.dynamic(name, start) or READS_ALL.search(src.words, d.open, d.close):
         return None
     param = _payload(parsed, d, name)
     if param is None or not _tested(src, start, close + 1):

@@ -198,7 +198,7 @@ def saved_fields(parsed, name: str, start: int, at: int, out: Fields) -> None:
         out.hide("")  # not made here (a parameter): whoever made it may have set values that save() sends too
     reads_all = parsed.memo.setdefault("reads_all", {})  # once per function body, not per save()
     if (lo, hi) not in reads_all:
-        reads_all[(lo, hi)] = READS_ALL.search(src.code, lo, hi) is not None
+        reads_all[(lo, hi)] = READS_ALL.search(src.words, lo, hi) is not None
     if reads_all[(lo, hi)] or THIS_CALL.search(src.code, start, at):
         out.hide("")  # ``compact()``, or a method of ``$this`` that may reach the object through a property
     for u in bindings.scoped_uses(name, body):

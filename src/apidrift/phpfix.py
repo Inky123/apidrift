@@ -6,10 +6,16 @@ parameters argument or a same-scope binding of the variable passed there. The wa
 
 There is no PHP binary where this runs, so nothing here can be checked by ``php -l``. Instead a site is
 refused (``unbounded``) whenever the file cannot be read with certainty or the code around the call can
-change variables without naming them: an unbalanced or uncertain file, a heredoc or a ``?>`` block in the
-call's function, ``extract()``, ``eval``, an include or a variable variable before the call. After the
-edit, :func:`phplex.same_structure` must hold and the fixer's usual re-scan oracle and leftover-token
-count run on the result.
+change variables without naming them: an unbalanced or uncertain file, a heredoc in the call's function,
+``extract()``, ``eval``, an include or a variable variable before the call. After the edit,
+:func:`phplex.same_structure` must hold and the fixer's usual re-scan oracle and leftover-token count run
+on the result.
+
+Inline HTML (a ``?>`` block) in the call's function is let through in two shapes only, and only where every
+tag is one PHP reads one way (:meth:`phplex.Lex.html_certain`): anywhere outside the call when the parameters
+are an array literal written at the call; and after the call when they are a variable, where everything
+followed lies before the first block. HTML inside the call, or before the call of a variable, is refused,
+and so is any HTML where a helper or a wrapper is involved.
 
 Value rewrites are an allow-list, as in :mod:`fixvalue`:
 
@@ -29,17 +35,16 @@ from .jsparse import Fields, Span
 from .migrations import Migration
 from .phplex import HEREDOC_KIND, HTML, Lex
 from .scanner import Usage, _resolve
+from .phpvalue import BARE_VARIABLE, ValueChecks
 from .sdkmap import SdkIndex
 
 UNBOUNDED = "unbounded"
 STRING_VALUE = re.compile(r"'([^'\\\n]*)'|\"([^\"\\\n${]*)\"")
 INTEGER = re.compile(r"\d+")
 REFERENCE = re.compile(r"\$(?!this\b)[A-Za-z_]\w*(?:->[A-Za-z_]\w*)*|\$this(?:->[A-Za-z_]\w*)+")
-BARE_VARIABLE = re.compile(r"\$([A-Za-z_]\w*)")
-BAD_HEAD = re.compile(r"-?\.?\d|(?:null|true|false|new)\b", re.I)
 
 
-class Locator:
+class Locator(ValueChecks):
     """Edit sites for the usages of one PHP file, parsing it once."""
 
     def __init__(self, text: str, language: str, index: SdkIndex) -> None:
@@ -60,7 +65,7 @@ class Locator:
         if not matches:
             return Sites(found_call=False)
         c, out = matches[0], Sites()
-        if not src.balanced or src.uncertain or self._unbounded_near(c.pos):
+        if not src.balanced or src.uncertain or self._unbounded_call(c, "[fields from " in usage.call):
             out.why = UNBOUNDED
             return out
         if c.hidden_by or m.target.split(".")[0] in {e.split(".")[0] for e in c.extra} or c.params is None or any(src.text.startswith("...", src.skip_space(a)) for a, _ in c.spans[: c.params + 1]):
@@ -92,6 +97,32 @@ class Locator:
         """A heredoc, or HTML after a ``?>``, in the function (or top-level code) that holds the call."""
         lo, hi = self.parsed.scopes.extent(pos)
         return any(kind == HEREDOC_KIND or (kind == HTML and a > lo) for a, b, kind in self.src.spans if a < hi and b > lo)
+
+    def _doubtful(self, pos: int) -> bool:
+        """Whether PHP runs the code at ``pos``, as this reader read it, depends on its settings or version."""
+        src = self.src
+        if not src.html_certain(*self.parsed.scopes.extent(pos)):
+            return True
+        # ``#[``: an attribute for PHP 8, and for PHP 7 a comment that reaches the end of the line
+        return "#[" in src.code[max(src.text.rfind("\n", 0, pos), src.text.rfind("\r", 0, pos)) + 1 : pos]
+
+    def _unbounded_call(self, c, helper: bool) -> bool:
+        """:meth:`_unbounded_near` for a call whose parameters are its own argument, where some HTML is safe.
+
+        HTML cannot change a variable, so what it can spoil is the reading itself. Nothing is let through
+        where a tag may or may not be code to PHP. With that settled, an array literal written at the call
+        is what is sent wherever the HTML is; a variable is followed from its assignments to the call, and
+        HTML is accepted only after that."""
+        src = self.src
+        lo, hi = self.parsed.scopes.extent(c.pos)
+        if self._doubtful(c.pos):
+            return True
+        html = [(a, b) for a, b, kind in src.spans if a < hi and b > lo and kind == HTML and a > lo]
+        if helper or not html or HEREDOC_KIND in src.kinds_in(lo, hi):
+            return self._unbounded_near(c.pos)
+        start, close = (c.start if 0 <= c.start < c.pos else c.pos), src.pairs.get(c.pos, hi)
+        direct = c.params is not None and src.array_open(src.skip_space(c.spans[c.params][0])) is not None
+        return any(b > start and a <= close if direct else a <= close for a, b in html)
 
     def _literal(self, opener: int, m: Migration, out: Sites) -> None:
         """Entries of ``m.target`` in the array literal at ``opener``, following a dotted target through
@@ -214,24 +245,6 @@ class Locator:
             parts = [trim(cuts[n] + (2 if n else 0), cuts[n + 1]) for n in range(len(cuts) - 1)]
             return parts if all(a < b for a, b in parts) else None
         return None
-
-    def _bad_binding(self, value: str, at: int, action: str) -> bool:
-        """A visible binding of the bare variable ``value`` holds something the action must not rewrite
-        blindly: a number or keyword, a keyed array, and for rename_first a string or an empty array."""
-        m = BARE_VARIABLE.fullmatch(value)
-        if m is None:
-            return False
-        for b in self.bindings.reaching(m.group(1), at):
-            if b.value < 0:
-                continue
-            opener = self.src.array_open(b.value)
-            if opener is not None:
-                els = phpparse.elements(self.src, opener)
-                if action != "rename_first" or not els or els[0].arrow >= 0 or self.text.startswith("...", els[0].start):
-                    return True
-            elif BAD_HEAD.match(self.text, b.value) or (action == "rename_first" and self.text[b.value] in "'\"`<"):
-                return True
-        return False
 
     # --- variables --------------------------------------------------------------------
 

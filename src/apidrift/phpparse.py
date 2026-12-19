@@ -27,6 +27,8 @@ VERB = re.compile(r"(\?->|->|::)\s*([A-Za-z_]\w*)\s*\(")
 USE_HEAD = re.compile(r"use(?<![\w$>:\\]use)\s+(?!function\b|const\b)")
 USE_STOP = re.compile(r"[;(){}]")
 NAMESPACE_DECL = re.compile(r"namespace(?<![\w$>:\\]namespace)\s+([A-Za-z_][\w\\]*)\s*[;{]")
+NAMESPACE_OPEN = re.compile(r"(?<![\w$>:\\])namespace(?:\s+[a-z_\x80-\U0010ffff][\w\\\x80-\U0010ffff]*)?\s*\{\Z")
+USE_AS = re.compile(r"\s+as\s+", re.I)
 USE_REACH = 4000  # an import statement longer than this is not read
 CLIENT = re.compile(
     r"(?:\$this\s*->\s*|\$)([A-Za-z_]\w*+)\s*=\s*new\s+(\\?[A-Za-z_][\w\\]*)"  # $stripe = new StripeClient(
@@ -157,6 +159,9 @@ def parse(text: str, resolve) -> Parsed:
         parsed.calls.append(resolved_at[start])
     for item in pending:
         phpdispatch.add(parsed, item, resolve, resolved_at, other)
+    if "?" in uses:
+        for c in parsed.calls:
+            c.hidden_by = c.hidden_by or f"another import of {uses['?'][0]}"
     # ``$owner->stripe()`` on the way to ``->subscriptions->update(`` is that call's receiver, not another call
     parsed.unresolved = [entry for start, entry in sorted(other.items()) if start not in resolved_at]
     return parsed
@@ -166,10 +171,15 @@ def parse(text: str, resolve) -> Parsed:
 
 
 def _uses(src: Lex) -> dict[str, list[str]]:
-    """``use Stripe\\Checkout\\Session;`` / ``use Stripe\\{A, B as C};``: local name -> namespace parts."""
+    """``use Stripe\\Checkout\\Session;`` / ``use Stripe\\{A, B as C};``: local name -> namespace parts. Names
+    are lower case, as PHP compares them. Under "?": the names imported twice for different classes, one of
+    them Stripe's (two namespaces in one file); the Stripe one is kept, and no call of the file is edited."""
     out: dict[str, list[str]] = {}
     code = src.code
-    for m in USE_HEAD.finditer(code):
+    for m in USE_HEAD.finditer(src.words):
+        block = src.enclosing(m.start())
+        if block >= 0 and not NAMESPACE_OPEN.search(src.words, max(0, block - 300), block + 1):
+            continue  # a class's ``use SomeTrait;``: PHP imports only at the top level or directly in a namespace
         stop = USE_STOP.search(code, m.end(), m.end() + USE_REACH)
         if stop is None or stop.group(0) not in ";{":
             continue  # a closure's ``use (...)``, or not a statement this reader follows
@@ -178,13 +188,19 @@ def _uses(src: Lex) -> dict[str, list[str]]:
             close = USE_STOP.search(code, stop.end(), stop.end() + USE_REACH)
             if close is None or close.group(0) != "}" or code[src.skip_space(close.end()) : src.skip_space(close.end()) + 1] != ";":
                 continue
-            items = [items[0].strip() + part.strip() for part in code[stop.end() : close.start()].split(",")] if len(items) == 1 else []
+            items = [items[0].strip() + part.strip() for part in code[stop.end() : close.start()].split(",") if part.strip()] if len(items) == 1 else []
         for item in items:
-            name, _, alias = item.strip().partition(" as ")
+            name, alias = (USE_AS.split(item.strip(), 1) + [""])[:2]
             parts = [p for p in name.strip().split("\\") if p]
             if parts and all(re.fullmatch(r"\w+", p) for p in parts):
-                out[alias.strip() or parts[-1]] = parts
-    spaces = {m.group(1) for m in NAMESPACE_DECL.finditer(code)}
+                local = (alias.strip() or parts[-1]).lower()
+                if out.get(local, parts) != parts:
+                    stripe = [p for p in (out[local], parts) if phpvendor.unprefix(p)[:1] == ["Stripe"]]
+                    if len(stripe) == 1:
+                        out.setdefault("?", []).append(local)
+                        parts = stripe[0]
+                out[local] = parts
+    spaces = {code[m.start(1) : m.end(1)] for m in NAMESPACE_DECL.finditer(src.words)}
     if spaces:  # under "": the file's namespace, which a name no ``use`` covers is relative to
         out[""] = [p for p in spaces.pop().split("\\") if p] if len(spaces) == 1 else ["?"]
     return out
@@ -196,8 +212,8 @@ def _qualify(name: str, uses: dict[str, list[str]]) -> list[str]:
     parts = [p for p in name.split("\\") if p]
     if name.startswith("\\") or not parts:
         return phpvendor.unprefix(parts)
-    if parts[0] in uses:
-        return phpvendor.unprefix(uses[parts[0]] + parts[1:])
+    if parts[0].lower() in uses:
+        return phpvendor.unprefix(uses[parts[0].lower()] + parts[1:])
     return phpvendor.unprefix(uses.get("", []) + parts)  # ``namespace App; Stripe\X`` is App\Stripe\X
 
 

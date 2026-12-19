@@ -14,32 +14,43 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
-from .phplex import STRING, Lex
+from .phplex import HEREDOC_KIND, STRING, Lex
+from .phploops import Loop, loops
 
-# These run over whole files, some of them damaged: no pattern may hold two runs of whitespace that can
+# Keyword patterns run on ``Lex.words`` (PHP keywords and function names are case-insensitive), the rest on
+# ``Lex.code``. These run over whole files, some of them damaged: no pattern may hold two runs of whitespace that can
 # trade characters with each other, or a long blank stretch costs its length squared.
 FUNC = re.compile(r"function(?<![\w$>:\\]function)\b\s*(?:&\s*)?(?:[A-Za-z_]\w*\s*)?\(")
 ARROW = re.compile(r"fn(?<![\w$>:\\]fn)\s*(?:&\s*)?\(")
 USE = re.compile(r"use\s*\(")
-CLASS = re.compile(r"(?:class(?<![\w$>:\\]class)|trait(?<![\w$>:\\]trait)|interface(?<![\w$>:\\]interface)|enum(?<![\w$>:\\]enum))\b")
+CLASS = re.compile(  # ``enum`` is a keyword only before a name and a body: ``Enum`` is also a common class name
+    r"(?:class(?<![\w$>:\\]class)\b|trait(?<![\w$>:\\]trait)\b|interface(?<![\w$>:\\]interface)\b"
+    r"|enum(?<![\w$>:\\]enum)\s++(?!(?:extends|implements)\b)[a-z_\x80-\U0010ffff][\w\x80-\U0010ffff]*+(?=\s*+(?:[:{]|implements\b)))"
+)
 BRACE_OR_END = re.compile(r"[{;]")
 HEADER_REACH = 4000  # how far past ``class`` its ``{`` is looked for
 VAR = re.compile(r"\$([A-Za-z_]\w*)")
 WORD_BEFORE = re.compile(r"([A-Za-z_]\w*)$")
 OP_ASSIGN = re.compile(r"(?:\*\*|<<|>>|\?\?|[-+*/.%&|^])=|\+\+|--")
-LOOPS = {"for", "foreach", "while", "do"}
 BY_REF = {  # built-ins and Laravel helpers that change their first argument in place
     "unset", "array_push", "array_unshift", "array_pop", "array_shift", "array_splice", "sort", "rsort", "usort",
     "uasort", "uksort", "ksort", "krsort", "asort", "arsort", "shuffle", "array_walk", "array_walk_recursive",
     "array_multisort", "settype", "data_set", "data_fill", "data_forget", "array_set", "array_forget", "set",
     "forget", "pull",
 }
-ALT_SYNTAX = re.compile(r"endif(?<!\wendif)\b|endforeach(?<!\wendforeach)\b|endwhile(?<!\wendwhile)\b|endfor(?<!\wendfor)\b|endswitch(?<!\wendswitch)\b")
+ALT_SYNTAX = re.compile(r"endif(?<!\wendif)\b|endforeach(?<!\wendforeach)\b|endwhile(?<!\wendwhile)\b|endfor(?<!\wendfor)\b|endswitch(?<!\wendswitch)\b"
+                        r"|goto(?<![\w$>:\\]goto)\s")
+INCLUDES = "|".join(rf"{w}(?<![\w$]{w})(?<!->{w})(?<!::{w})\b" for w in ("include", "include_once", "require", "require_once"))
 UNBOUNDED = re.compile(  # code that can create or change a variable without naming it
-    r"extract(?<!\wextract)\s*\(|eval(?<!\weval)\s*\(|parse_str(?<!\wparse_str)\s*\(|include(?<!\winclude)\b"
-    r"|include_once(?<!\winclude_once)\b|require(?<!\wrequire)\b|require_once(?<!\wrequire_once)\b|\$\$|\$\{"
+    r"extract(?<![\w$>:]extract)\s*\(|eval(?<![\w$>:]eval)\s*\(|parse_str(?<![\w$>:]parse_str)\s*\(|\$\$|\$\{|" + INCLUDES
 )
-READS_ALL = re.compile(r"compact(?<!\wcompact)\s*\(|get_defined_vars(?<!\wget_defined_vars)\s*\(")
+READS_ALL = re.compile(r"compact(?<![\w$]compact)(?<!->compact)(?<!::compact)\s*\(|get_defined_vars(?<!\wget_defined_vars)\s*\(")
+SEES_ALL = re.compile(r"eval(?<![\w$>:]eval)\s*\(|\$\$|\$\{|" + INCLUDES)  # can read a variable without naming it
+SEES_IN_TEXT = re.compile(r"\$\{(?!\s*\w+\s*[}\[])")  # ``"{${$n}}"``: the same inside a string (``"${name}"`` names it)
+ARGS = re.compile(r"func_get_args?(?<![\w$>:]func_get_arg)(?<![\w$>:]func_get_args)\s*\(")
+GLOBAL = re.compile(r"global(?<![\w$>:\\]global)\b([^;]*+)")
+CONDITIONS = ("if", "elseif", "while", "for", "foreach", "switch", "declare")
+KEY_READ = re.compile(r"\[(['\"]?)([A-Za-z_]\w*)\1\]")
 BIND, WRITE, INPLACE, OPAQUE, USED = "bind", "write", "inplace", "opaque", "use"
 
 
@@ -73,26 +84,26 @@ class Scopes:
         self.arrows: list[tuple[int, int, frozenset[str]]] = []  # (``fn``, end of its expression, names)
         self.headers: set[int] = set()  # ``(`` of parameter lists: ``$x = []`` there is a default, not code
         self.classes: set[int] = set()  # class body braces
-        text = src.code
-        for m in CLASS.finditer(text):
+        text, words = src.code, src.words
+        for m in CLASS.finditer(words):
             brace = BRACE_OR_END.search(text, m.end(), m.end() + HEADER_REACH)
             if brace and brace.group(0) == "{":
                 self.classes.add(brace.start())
-        for m in FUNC.finditer(text):
+        for m in FUNC.finditer(words):
             close = src.pairs.get(m.end() - 1)
             if close is None:
                 continue
             names = set(VAR.findall(text, m.end(), close))
             self.headers.add(m.end() - 1)
             j = src.skip_space(close + 1)
-            use = USE.match(text, j)
+            use = USE.match(words, j)
             if use and (use.end() - 1) in src.pairs:
                 names |= set(VAR.findall(text, use.end(), src.pairs[use.end() - 1]))
                 j = src.pairs[use.end() - 1] + 1
             j = src.skip_scalar(j, "{;")  # past a return type; an abstract method ends in ``;``
             if j < src.n and text[j] == "{" and j in src.pairs:
                 self.bodies[j] = (j, src.pairs[j], frozenset(names))
-        for m in ARROW.finditer(text):
+        for m in ARROW.finditer(words):
             close = src.pairs.get(m.end() - 1)
             if close is None:
                 continue
@@ -136,7 +147,8 @@ class Bindings:
         self.src, self.scopes = src, scopes
         self.by_name: dict[str, list[Binding]] = {}
         self.uses: dict[str, list[Use]] = {}
-        self._loops: list[tuple[int, int]] | None = None
+        self._loops: list[Loop] | None = None
+        self._globals: set[str] | None = None  # names some function declares ``global``
         self._holes = None  # string text with interpolation holes cut out, for ``escapes`` (built on first use)
         self._scope: dict[int, tuple | None] = {}  # occurrence -> the function body it is in
         self._scoped: tuple[dict, dict] | None = None  # (name, body) -> its uses / its bindings, built on first use
@@ -167,7 +179,7 @@ class Bindings:
         src, text = self.src, self.src.text
         before = text[max(0, p - 12) : p]
         word = WORD_BEFORE.search(before)
-        if (before.endswith("&") and not before.endswith("&&")) or (word and word.group(1) in ("global", "static", "as")):
+        if (before.endswith("&") and not before.endswith("&&")) or (word and word.group(1).lower() in ("global", "static", "as")):
             return Use(start, OPAQUE)
         if self._written_by_context(start):
             return Use(start, OPAQUE)
@@ -225,20 +237,20 @@ class Bindings:
         opener = src.enclosing(pos)
         if opener < 0:
             return False
-        head = WORD_BEFORE.search(text, max(0, opener - 40), src.back_space(opener))
-        word = head.group(1) if head else ""
+        head = WORD_BEFORE.search(src.code, max(0, opener - 40), src.back_space(opener))
+        word = head.group(1).lower() if head else ""
         if text[opener] == "(":
             if word == "catch":
                 return True  # ``catch (\Exception $e)``: assigned the exception
             if word == "foreach":
-                return re.search(r"\bas\b", text[opener:pos]) is not None
+                return re.search(r"\bas\b", text[opener:pos], re.I) is not None
             if word in BY_REF and src.skip_space(opener + 1) == pos:
                 return True
             if word != "list":
                 return False
         elif text[opener] == "[" and word == "as":
             return True  # foreach ($rows as [$a, $x])
-        elif text[opener] != "[" or word or text[src.back_space(opener) - 1 : src.back_space(opener)] in ("]", ")", "}"):
+        elif text[opener] != "[" or self._subscripts(opener):
             return False  # a block, or a subscript: ``$x[$i]``
         while src.parent.get(opener, -1) >= 0 and text[src.parent[opener]] in "[(" and self._destructures(src.parent[opener]):
             opener = src.parent[opener]
@@ -246,10 +258,31 @@ class Bindings:
         return text.startswith("=", after) and text[after + 1 : after + 2] not in ("=", ">")
 
     def _destructures(self, opener: int) -> bool:
-        text, p = self.src.text, self.src.back_space(opener)
-        if text[opener] == "(":
-            return text[max(0, p - 4) : p] == "list"
-        return not (text[p - 1 : p].isalnum() or text[p - 1 : p] in ("_", "]", ")", "}"))
+        p = self.src.back_space(opener)
+        if self.src.text[opener] == "(":
+            return self.src.words[max(0, p - 4) : p] == "list"
+        return not self._subscripts(opener)
+
+    def _subscripts(self, opener: int) -> bool:
+        """The ``[`` at ``opener`` indexes the value before it; otherwise it starts an array or a list. Only a
+        variable, a property or a call can be indexed and then assigned to, so ``else [$a] = ...`` and a ``[``
+        after a block or an ``if (...)`` start one."""
+        src, code = self.src, self.src.code
+        p = src.back_space(opener)
+        c = code[p - 1 : p]  # a blank where an open tag ends
+        if c == "]":
+            return True
+        if c in (")", "}"):
+            q = src.back.get(p - 1)
+            before = src.back_space(q) if q is not None else 0
+            if c == "}":
+                return code[max(0, before - 2) : before] in ("->", "::") or code[before - 1 : before] == "$"
+            word = WORD_BEFORE.search(src.words, max(0, before - 12), before)
+            return word is None or word.group(1) not in CONDITIONS
+        word = WORD_BEFORE.search(code, max(0, p - 40), p)
+        before = src.back_space(word.start()) if word else 0
+        return word is not None and (code[word.start() - 1 : word.start()] in ("$", "_") or code[max(0, before - 2) : before] in ("->", "::")
+                                     or code[word.start() - 1 : word.start()].isalnum())
 
     # --- questions ----------------------------------------------------------------------
 
@@ -311,9 +344,9 @@ class Bindings:
         first = min((b.pos for b in out), default=at)
         if any(b.pos > at and self._same_loop(b.pos, at) for b in mine):
             return unknown
-        if ALT_SYNTAX.search(src.code, lo, hi):
+        if ALT_SYNTAX.search(src.words, lo, hi):
             return unknown
-        if out and self.unbounded(first, at):
+        if out and self.unbounded(first, self._loop_end(first if dominated else lo, at)):
             return unknown
         return out
 
@@ -331,7 +364,7 @@ class Bindings:
         inside = block > scope_open and block < at < src.pairs[block]  # the call is in the assignment's block
         if inside and self._head(block) == "switch":
             return None  # another ``case`` of the same switch: not decided
-        if prev in (")", ":") or (word and word.group(1) in ("else", "do")):
+        if prev in (")", ":") or (word and word.group(1).lower() in ("else", "do")):
             return True  # the body of a brace-less ``if``/loop, or a ``case`` label
         if not (p == 0 or prev in ";{}" or src.masked(p - 1)):
             return None
@@ -344,12 +377,20 @@ class Bindings:
         if p > 0 and text[p - 1] == ")" and (p - 1) in src.back:
             p = src.back_space(src.back[p - 1])
         word = WORD_BEFORE.search(text, max(0, p - 12), p)
-        return word.group(1) if word else ""
+        return word.group(1).lower() if word else ""
+
+    def _loop_blocks(self) -> list[Loop]:
+        if self._loops is None:
+            self._loops = loops(self.src)
+        return self._loops
 
     def _same_loop(self, pos: int, at: int) -> bool:
-        if self._loops is None:
-            self._loops = [(o, c) for o, c in self.src.pairs.items() if self.src.text[o] == "{" and self._head(o) in LOOPS]
-        return any(o < pos < c and o < at < c for o, c in self._loops)
+        return any(x.start < pos < x.end and x.start < at < x.end for x in self._loop_blocks())
+
+    def _loop_end(self, first: int, at: int) -> int:
+        """Where the code that can run between a binding at ``first`` and ``at`` ends: ``at``, or the end of
+        the outermost loop entered since, whose later statements run before the next pass."""
+        return max((x.end for x in self._loop_blocks() if first < x.body and x.start < at < x.end), default=at)
 
     def mutations(self, name: str, after: int, before: int) -> list[Use]:
         """Writes into ``name`` between its literal and the call, in the call's own scope."""
@@ -370,7 +411,7 @@ class Bindings:
         same endpoint, which the oracle checks), a read of another key when ``key`` is given
         (``$p['amount']``), and a use that only a different, known binding of ``name`` reaches."""
         lo, hi = self.scopes.extent(at)
-        if READS_ALL.search(self.src.code, lo, hi):
+        if READS_ALL.search(self.src.words, lo, hi) or self.seen_unnamed(name, at):
             return True
         ours = {b.pos for b in self.reaching(name, at)}
         for u in self._in_scope(name, at):
@@ -384,9 +425,36 @@ class Bindings:
                 return True
         return self._interpolated(name, lo, hi)
 
-    def _interpolated(self, name: str, lo: int, hi: int) -> bool:
+    def seen_unnamed(self, name: str, at: int) -> bool:
+        """Code after ``at`` in its scope that may read ``name`` without naming it (``include 'view.php'``,
+        ``eval``, ``$$n``), or, for a top-level variable, a function of this file that reaches it as a global."""
+        src, body, (_, hi) = self.src, self.scopes.innermost(at), self.scopes.extent(at)
+        # in a loop, what stands before the call runs after it too, on the next pass
+        lo = min((x.start for x in self._loop_blocks() if x.start < at < x.end and self.scopes.innermost(x.start) == body), default=at)
+        if any(self.scopes.innermost(m.start()) == body for m in SEES_ALL.finditer(src.words, lo, hi)):
+            return True
+        if any(self._filled(m.start()) for m in SEES_IN_TEXT.finditer(src.text, lo, hi)):
+            return True
+        if body is not None:  # PHP 7 gives func_get_args() a parameter's present value, not the one passed
+            return name in body[2] and ARGS.search(src.words, body[0], hi) is not None
+        if self._globals is None:
+            self._globals = {n for m in GLOBAL.finditer(src.words) for n in VAR.findall(src.code, m.start(1), m.end(1))}
+        # any use of $GLOBALS, in a string too, except one entry of another name: ``$GLOBALS['db']``
+        other = re.compile(rf"\$GLOBALS(?!\w)(?!\s*\[\s*(['\"])(?!{re.escape(name)}\1)[^'\"\\$]+\1\s*\])")
+        return name in self._globals or any(not src.masked(m.start()) or self._filled(m.start()) for m in other.finditer(src.text))
+
+    def _filled(self, pos: int) -> bool:
+        """``pos`` is in a string PHP fills variables into: not a comment, ``'...'``, a nowdoc or HTML."""
+        span = self.src.span_at(pos)
+        if span is None:
+            return False
+        head = self.src.text[span[0] : span[0] + 40]
+        return (span[2] == STRING and head[:1] != "'") or (span[2] == HEREDOC_KIND and head[3:].lstrip(" \t")[:1] != "'")
+
+    def _interpolated(self, name: str, lo: int, hi: int, key: str | None = None) -> bool:
         """``$name`` read inside a double-quoted string, backtick string or heredoc between ``lo`` and ``hi``
-        (``"{$p['k']}"``, ``"$p[k]"``, ``"${p}"``): a use the blanked ``code`` never shows (:mod:`strholes`)."""
+        (``"{$p['k']}"``, ``"$p[k]"``, ``"${p}"``): a use the blanked ``code`` never shows (:mod:`strholes`).
+        With ``key``, a read of another literal key does not count."""
         if self._holes is None:
             from .strholes import Holes
 
@@ -394,6 +462,7 @@ class Bindings:
         pattern = re.compile(rf"\$\{{?\s*({re.escape(name)})(?!\w)")  # ``$p`` or ``${p}``
         return any(
             self.src.masked(m.start(1)) and not self._holes.covers(m.start(1))
+            and not (key is not None and (k := KEY_READ.match(self.src.text, m.end())) and k.group(2) != key)
             for m in pattern.finditer(self.src.text, lo, hi)
         )
 
@@ -403,8 +472,8 @@ class Bindings:
         lo, hi = self.scopes.extent(at)
         body = self.scopes.innermost(at)
         first = min((b.pos for b in self.scoped_binds(name, body) if b.pos < at), default=lo)
-        return READS_ALL.search(self.src.code, lo, hi) is not None or self.unbounded(first, at)
+        return READS_ALL.search(self.src.words, lo, hi) is not None or self.unbounded(first, self._loop_end(first, at))
 
     def unbounded(self, lo: int, hi: int) -> bool:
         """``extract()``, ``eval``, an include or a variable variable between ``lo`` and ``hi``."""
-        return UNBOUNDED.search(self.src.code, lo, hi) is not None
+        return UNBOUNDED.search(self.src.words, lo, hi) is not None

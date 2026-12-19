@@ -9,6 +9,13 @@ a string can never be taken for code. Nothing is executed and no PHP binary is i
 string or comment, or a heredoc whose closing line differs between PHP before and after 7.3. The fixer
 refuses such a file. :func:`same_structure` is the fixer's before/after check: an edit must leave every
 span and every bracket pair outside itself exactly where it was.
+
+:meth:`Lex.html_certain` answers the same question for the HTML of one stretch: whether every span read as
+HTML there is text under every PHP setting and version, and ends where PHP's own code begins. It is false
+for ``<?`` short tags, ``<%`` and ``<script language="php">``, which are code or text depending on the server.
+
+In ``code``, the blanked text, a ``?>`` leaves a ``;``: PHP ends the statement there, so nothing before the
+tag (``namespace App ?>``) can be read together with what follows the HTML.
 """
 
 from __future__ import annotations
@@ -20,7 +27,19 @@ import re
 from . import textpos
 
 OPEN_TAG = re.compile(r"<\?(?:php(?=\s|$)|=)", re.I)
-HEREDOC = re.compile(r"<<<[ \t]*(?:\"([A-Za-z_]\w*)\"|'([A-Za-z_]\w*)'|([A-Za-z_]\w*))[ \t]*\r?\n")
+TAG_SPACE = " \t\r\n"  # what PHP itself accepts after ``<?php`` (``\s`` above also takes a form feed or a no-break space)
+NAME_CHAR = r"[\w\x80-\U0010ffff]"  # PHP names may hold any character past ASCII
+LINE_END = re.compile(r"\?>|\r|\n")  # what ends a ``//`` comment, a lone carriage return included
+XML_TAG = re.compile(r"<\?(?:xml|xml-stylesheet|mso-application)\s++[a-z_][\w:.-]*+\s*+=", re.I)  # a syntax error where
+# short tags are on (two names in a row), so in a file that runs it is text
+HIDES = re.compile(r"/\*|<<<|['\"`]|__halt_compiler|^\s*(?:use|namespace)\s", re.I)  # in a short tag run as code: may
+# swallow what follows it, or change what its names mean
+DOUBTFUL_TAG = re.compile(r"<\?(?!php\s|=)|<%|<script\s++language\s*+=\s*+[\"']?php[\"']?\s*+>", re.I)
+TAG_ENDS = {"<?": "?>", "<%": "%>", "<s": "</script", "<S": "</script"}
+ASCII_LOWER = {c: c + 32 for c in range(65, 91)}
+OLD_TAG = re.compile(r"<%|<script\s++language\s*+=\s*+[\"']?php", re.I)  # code before PHP 7, text since
+LABEL = r"[A-Za-z_\x80-\U0010ffff][\w\x80-\U0010ffff]*"
+HEREDOC = re.compile(rf"<<<[ \t]*(?:\"({LABEL})\"|'({LABEL})'|({LABEL}))[ \t]*(?:\r\n?|\n)")
 INTERESTING = re.compile(r"[?#/'\"`<()\[\]{}]")
 ARRAY = re.compile(r"array\s*\(", re.I)
 NOT_NEWLINE = re.compile(r"[^\n]")
@@ -43,16 +62,29 @@ class Lex:
         self.uncertain = False
         self._old_closers: dict[str, int] = {}  # heredoc marker -> start of its last pre-7.3 closing line
         self._newlines: list[int] | None = None  # for :meth:`line`, found once
+        self._known: dict[int, bool] = {}  # HTML span -> whether every tag in it is certain
+        self._words: str | None = None  # for :attr:`words`, made once
+        self._data = self.n  # where the data after ``__halt_compiler();`` starts
         self._run()
         self.starts = [s[0] for s in self.spans]
         self.opens = sorted(self.pairs)
         # The same text with every opaque span blanked out, offsets unchanged: what the patterns that look
         # for code are run on, so a word inside a string or comment is never matched (or even scanned).
         pieces, last = [], 0
-        for a, b, _ in self.spans:
-            pieces += [text[last:a], NOT_NEWLINE.sub(" ", text[a:b])]
+        for a, b, kind in self.spans:
+            blank = NOT_NEWLINE.sub(" ", text[a:b])
+            pieces += [text[last:a], ";" + blank[1:] if kind == HTML and text.startswith("?>", a) else blank]
             last = b
         self.code = "".join(pieces) + text[last:]
+
+    @property
+    def words(self) -> str:
+        """``code`` in lower case, offsets unchanged: PHP's keywords and function names (not its variables)
+        mean the same in any case, so ``EXTRACT($x)`` and ``ENDIF`` are looked for here."""
+        if self._words is None:
+            low = self.code.lower()
+            self._words = low if len(low) == self.n else self.code.translate(ASCII_LOWER)
+        return self._words
 
     # --- the pass ---------------------------------------------------------------------
 
@@ -61,14 +93,27 @@ class Lex:
         stack: list[int] = []
         around: dict[int, int] = {}  # every opening bracket -> the one open when it was read
         i = 0 if self.fragment else self._html(0)
+        halts, attribute = "__halt_compiler" in text.lower(), -1
         while i < n:
             m = INTERESTING.search(text, i)
             if m is None:
                 break
             i, c = m.start(), m.group(0)
+            if halts and c == "(" and (halt := self._halt(i)):
+                self.pairs[i], self.back[halt[0]] = halt[0], i
+                around[i] = stack[-1] if stack else -1
+                self._data = halt[1]
+                if self._data < n:
+                    self.spans.append((self._data, n, HTML))
+                break
+            if c == "#" and text.startswith("#[", i):  # an attribute for PHP 8, a comment to the line's end for PHP 7
+                m = LINE_END.search(text, i)
+                attribute, i = (m.start() if m else n), i + 1
+                continue
+            before = i
             if c == "?":
                 i = self._html(i) if text.startswith("?>", i) else i + 1
-            elif (c == "#" and not text.startswith("#[", i)) or text.startswith("//", i):
+            elif c == "#" or text.startswith("//", i):
                 i = self._add(i, self._line_comment(i), COMMENT)
             elif text.startswith("/*", i):
                 end = text.find("*/", i + 2)
@@ -92,6 +137,8 @@ class Lex:
                 i += 1
             else:
                 i += 1
+            if before < attribute < i:
+                self.uncertain = True  # a string or comment opened in the attribute's line runs past it
         if stack:
             self.balanced = False
         for opener in self.pairs:  # in an unbalanced file a bracket that never closes is not anyone's parent
@@ -99,6 +146,43 @@ class Lex:
             while up >= 0 and up not in self.pairs:
                 up = around[up]
             self.parent[opener] = up
+
+    def _halt(self, i: int) -> tuple[int, int] | None:
+        """``__halt_compiler();`` whose ``(`` is at ``i``: (its ``)``, where the data PHP never reads starts).
+        Comments may stand between its tokens; a method or variable of that name is not it."""
+        text, p, k = self.text, i, len(self.spans)
+        while True:
+            p = len(text[max(0, p - 4000) : p].rstrip()) + max(0, p - 4000)
+            if not k or self.spans[k - 1][1] < p:
+                break
+            if self.spans[k - 1][2] != COMMENT:
+                return None
+            k, p = k - 1, self.spans[k - 1][0]
+        if text[max(0, p - 15) : p].lower() != "__halt_compiler":
+            return None
+        before = text[max(0, p - 60) : p - 15]
+        if re.search(rf"(?:{NAME_CHAR}|\$)\Z", before) or before.rstrip().endswith(("->", "::", "function")):
+            return None
+        close = self._past_comments(i + 1)
+        if text[close : close + 1] != ")":
+            return None
+        end = self._past_comments(close + 1)
+        return (close, end + 1) if text.startswith(";", end) else (close, end + 2) if text.startswith("?>", end) else None
+
+    def _past_comments(self, i: int) -> int:
+        """``skip_space`` while the spans are still being made."""
+        text = self.text
+        while i < self.n:
+            if text[i].isspace():
+                i += 1
+            elif text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                i = self.n if end < 0 else end + 2
+            elif text.startswith("//", i) or (text[i] == "#" and not text.startswith("#[", i)):
+                i = self._line_comment(i)
+            else:
+                break
+        return i
 
     def _add(self, start: int, end: int, kind: str) -> int:
         self.spans.append((start, end, kind))
@@ -112,11 +196,53 @@ class Lex:
             self.spans.append((i, end, HTML))
         return end
 
+    def html_certain(self, lo: int, hi: int) -> bool:
+        """Every HTML span that overlaps ``[lo, hi)`` is text whatever the server's settings, and the tag that
+        ends it is one PHP always takes: ``<?=``, or ``<?php`` before a space, tab or line end. A span with any
+        other ``<?`` in it (``<? if ($x): ?>``, ``<?phpx``), a ``<%`` or a ``<script language="php">`` is code
+        with ``short_open_tag`` or ``asp_tags`` on, or before PHP 7, and text otherwise: this pass read it as
+        text and cannot know. Such a tag before ``lo`` matters only when the code in it could also swallow
+        what follows (a comment, a string or a heredoc opened there)."""
+        for a, b, kind in self.spans:
+            if a >= hi:
+                break
+            if kind == HTML and not self._certain(a, b) and (b > lo or self._hides(a, b)):
+                return False
+        return True
+
+    def _hides(self, a: int, b: int) -> bool:
+        text = self.text
+        while m := DOUBTFUL_TAG.search(text, a, b):
+            xml = XML_TAG.match(text, m.start())
+            end = text.find(TAG_ENDS[m.group(0)[:2]], m.end(), b)
+            end = b if end < 0 else end
+            if xml is None and HIDES.search(text[m.end() : end]):
+                return True
+            a = end
+        return False
+
+    def _certain(self, a: int, b: int) -> bool:
+        if a not in self._known:
+            self._known[a] = self._read_tags(a, b)
+        return self._known[a]
+
+    def _read_tags(self, a: int, b: int) -> bool:
+        text = self.text
+        if a >= self._data:
+            return True  # never read by PHP at all
+        if OLD_TAG.search(text, a, b):
+            return False
+        first = text.find("<?", a, b)
+        while first >= 0 and (xml := XML_TAG.match(text, first)):
+            first = text.find("<?", xml.end(), b)
+        if first < 0:
+            return b == self.n  # no tag at all: the file ends in HTML
+        tag = text[first:b].lower()  # anything longer than a tag means an earlier ``<?`` that did not open PHP
+        return tag == "<?=" or (tag == "<?php" and (b == self.n or text[b] in TAG_SPACE))
+
     def _line_comment(self, i: int) -> int:
-        nl = self.text.find("\n", i)
-        nl = self.n if nl < 0 else nl
-        close = self.text.find("?>", i, nl)  # a closing tag ends a one-line comment
-        return close if close >= 0 else nl
+        m = LINE_END.search(self.text, i)
+        return m.start() if m else self.n
 
     def _string(self, i: int) -> int:
         text, quote = self.text, self.text[i]
@@ -155,13 +281,13 @@ class Lex:
 
     def _heredoc(self, m: re.Match[str]) -> int:
         marker = m.group(1) or m.group(2) or m.group(3)
-        close = re.compile(rf"^[ \t]*{marker}(?!\w)", re.M).search(self.text, m.end())
+        close = re.compile(rf"(?<=[\r\n])[ \t]*{marker}(?!{NAME_CHAR})").search(self.text, m.end())
         if close is None:
             self.uncertain = True
             return self.n
         # Before PHP 7.3 the closing marker had to start its line and end it (``EOT;``). When the line found
         # here is not of that form and a later one is, the two rules end the heredoc in different places.
-        old = re.compile(rf"^{marker};?\r?$", re.M)
+        old = re.compile(rf"(?<=[\r\n]){marker};?(?=[\r\n]|\Z)")
         if marker not in self._old_closers:  # found once per marker, so many heredocs do not rescan the file
             self._old_closers[marker] = max((m.start() for m in old.finditer(self.text, close.start())), default=-1)
         if not old.match(self.text, close.start()) and self._old_closers[marker] > close.end():

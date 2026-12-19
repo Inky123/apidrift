@@ -56,25 +56,21 @@ def variable_fields(parsed, name: str, at: int, out: Fields, depth: int = 0) -> 
 
 def writes(parsed, name: str, after: int, at: int) -> list:
     """Writes into ``name`` that reach the call at ``at``: between its first reaching binding and the call, and
-    after the call in a loop around it, when nothing binds ``name`` again between that loop's start and the
-    call (then the write reaches the call on the next pass)."""
+    after the call in a loop around it, when nothing is sure to bind ``name`` again between that loop's
+    start and the call (then the write reaches the call on the next pass)."""
     bindings = parsed.bindings
     out = bindings.mutations(name, after, at)
     mine = bindings._in_scope(name, at)
     seen = {u.pos for u in out}
-    for o, c in _loops(bindings):
-        if not o < at < c or any(u.kind == BIND and o < u.pos < at for u in mine):
+    scope = bindings.scopes.extent(at)[0]
+    for o, _, c in bindings._loop_blocks():
+        if not o < at < c or any(u.kind == BIND and o < u.pos < at and bindings._conditional(u.pos, at, scope) is False for u in mine):
             continue
         for u in mine:
             if at < u.pos < c and u.kind == WRITE and u.pos not in seen:
                 out.append(u)
                 seen.add(u.pos)
     return out
-
-
-def _loops(bindings) -> list[tuple[int, int]]:
-    bindings._same_loop(0, 0)  # fills the loop table
-    return bindings._loops or []
 
 
 def written(parsed, write, out: Fields) -> None:

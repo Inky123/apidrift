@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from . import phpparse
 from .jsparse import Fields, Found
 from .jshelpers import MAX_DEPTH, SUFFIX
+from .phpscope import ARGS, READS_ALL
 
 NAMED = re.compile(r"(?<![\w$>:\\])function\s*(?:&\s*)?([A-Za-z_]\w*)\s*\(")
 RETURN = re.compile(r"(?<![\w$>:\\])return\b")
@@ -65,7 +66,7 @@ class PhpHelpers:
         self.parsed, self.src, self.bindings, self.scopes = parsed, parsed.src, parsed.bindings, parsed.scopes
         self.defs: dict[str, list[Definition]] = {}
         code = self.src.code
-        for m in NAMED.finditer(code):
+        for m in NAMED.finditer(self.src.words):
             paren = m.end() - 1
             close = self.src.pairs.get(paren)
             if close is None:
@@ -78,7 +79,7 @@ class PhpHelpers:
                 for p in _split(self.src, paren)
             )
             method = self.src.enclosing(m.start()) in self.scopes.classes
-            d = Definition(m.group(1), m.start(1), j, self.src.pairs[j], params, method)
+            d = Definition(code[m.start(1) : m.end(1)], m.start(1), j, self.src.pairs[j], params, method)
             self.defs.setdefault(d.name.lower(), []).append(d)
         self.callers: list[Caller] = []
         self._calls: tuple[dict[str, list[re.Match]], dict[str, list[re.Match]]] | None = None  # callee -> calls
@@ -105,6 +106,14 @@ class PhpHelpers:
     def unique(self, name: str, method: bool) -> Definition | None:
         found = self.defs.get(name.lower(), [])
         return found[0] if len(found) == 1 and found[0].method == method else None
+
+    def exposes(self, d: Definition, k: int, key: str | None = None) -> bool:
+        """The wrapper's body can use its parameter ``k`` without naming it, or names it in a string: an
+        included file, ``$$n``, ``compact()``, ``func_get_args()``, ``"{$this->json($params)}"``. A string that
+        reads one literal key other than ``key`` is not such a use."""
+        if READS_ALL.search(self.src.words, d.open, d.close) or ARGS.search(self.src.words, d.open, d.close):
+            return True
+        return self.bindings.seen_unnamed(d.params[k], d.open + 1) or self.bindings._interpolated(d.params[k], d.open, d.close, key)
 
     def enclosing(self, pos: int) -> Definition | None:
         body = self.scopes.innermost(pos)
@@ -154,7 +163,7 @@ class PhpHelpers:
     def returns(self, d: Definition) -> list[tuple[int | None, str | None, int]] | None:
         """(array opener, or None; local name, or None; position) for every ``return`` of ``d``."""
         src, text, out = self.src, self.src.text, []
-        for m in RETURN.finditer(src.code, d.open, d.close):
+        for m in RETURN.finditer(src.words, d.open, d.close):
             if self.scopes.innermost(m.start()) is None or self.scopes.innermost(m.start())[0] != d.open:
                 continue
             j = src.skip_space(m.end())

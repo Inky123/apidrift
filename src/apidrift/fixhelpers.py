@@ -319,8 +319,12 @@ def php_caller_sites(loc, usage, m):
     if k.call.hidden_by or head in {e.split(".")[0] for e in k.call.extra}:
         out.incomplete = True  # a dispatch wrapper changes these parameters, or writes this key (phpdispatch)
         return out
-    if not src.balanced or src.uncertain or loc._unbounded_near(k.pos):
+    body = k.wrapper
+    if not src.balanced or src.uncertain or loc._doubtful(k.pos) or loc._unbounded_near(k.pos) or not src.html_certain(body.open, body.close):
         out.why = "unbounded"
+        return out
+    if helpers.exposes(k.wrapper, helpers.forwarded(k.call)[1], head):
+        out.why = SHARED  # the wrapper also uses its parameter without naming it
         return out
     i = src.skip_space(k.arg[0])
     opener = src.array_open(i)

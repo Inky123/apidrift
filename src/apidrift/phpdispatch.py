@@ -429,8 +429,8 @@ def _own_class(fn: _Fn, name: str) -> tuple[str, ...] | None:
 def _qualify(f: _File, name: str) -> str:
     parts = [p for p in name.split("\\") if p]
     if not name.startswith("\\"):
-        if parts and parts[0] in f.uses:
-            parts = f.uses[parts[0]] + parts[1:]
+        if parts and parts[0].lower() in f.uses:
+            parts = f.uses[parts[0].lower()] + parts[1:]
         elif f.namespace:
             parts = f.namespace.split("\\") + parts
     return "\\".join(parts).lower()
